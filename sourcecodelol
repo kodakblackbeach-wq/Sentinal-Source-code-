@@ -1,0 +1,2013 @@
+mainwindow.xaml.cs
+-----------------------------
+
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.Json;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Shapes;
+using Microsoft.Win32;
+
+namespace MiniGotham
+{
+    public partial class MainWindow : Window
+    {
+        private List<Person> _allPeople = new();
+        private readonly List<Person> _investigation = new();
+        private readonly List<string> _activityEvents = new();
+        private readonly List<string> _searchHistory = new();
+        private readonly Dictionary<string, string> _entityNotes = new();
+        private readonly Dictionary<string, List<string>> _entityTags = new();
+
+        private string? _dbPath;
+        private Person? _selectedPerson;
+        private const string DataFileName = "sentinel_apex_data.json";
+
+        private double _graphZoom = 1.0;
+        private double _graphOffsetX, _graphOffsetY;
+        private bool _graphDragging;
+        private Point _graphDragStart;
+        private readonly List<Person> _graphEntities = new();
+        private readonly Dictionary<string, Point> _graphNodePositions = new();
+        private readonly HashSet<string> _manualGraphConnections = new();
+        private readonly HashSet<string> _selectedGraphNodeKeys = new();
+        private string? _selectedGraphConnectionKey;
+        private readonly Stack<GraphStateSnapshot> _graphUndoStack = new();
+        private bool _showAutoConnections = true;
+        private bool _showManualConnections = true;
+        private bool _graphSelecting;
+        private Point _graphSelectionStart;
+        private Rectangle? _graphSelectionRectVisual;
+        private Person? _graphDraggingNode;
+        private Point _graphNodeDragOffset;
+
+        private static readonly string[] TagOptions = { "Lead", "Suspicious", "Verified", "Priority", "Excluded" };
+
+        public MainWindow()
+        {
+            InitializeComponent();
+            PreviewKeyDown += MainWindow_PreviewKeyDown;
+            LoadPersistedData();
+            InitThemes();
+            LoadDatabase();
+            ApplyFilters();
+        }
+
+        private void InitThemes()
+        {
+            ThemeCombo.Items.Clear();
+            foreach (var t in AppTheme.BuiltIn)
+                ThemeCombo.Items.Add(t.Name);
+            ThemeCombo.Items.Add("Custom");
+            var idx = 0;
+            for (int i = 0; i < ThemeCombo.Items.Count; i++)
+            {
+                if (ThemeCombo.Items[i]?.ToString() == (_savedThemeName ?? "Light"))
+                {
+                    idx = i;
+                    break;
+                }
+            }
+            ThemeCombo.SelectedIndex = idx;
+            ApplyTheme(GetCurrentTheme());
+        }
+
+        private AppTheme GetCurrentTheme()
+        {
+            var name = ThemeCombo.SelectedItem?.ToString();
+            if (name == "Custom") return LoadCustomTheme();
+            return AppTheme.BuiltIn.FirstOrDefault(t => t.Name == name) ?? AppTheme.Light;
+        }
+
+        private AppTheme LoadCustomTheme()
+        {
+            try
+            {
+                var path = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "theme.json");
+                if (!File.Exists(path)) return AppTheme.Dark;
+                var json = File.ReadAllText(path);
+                var doc = JsonDocument.Parse(json);
+                var root = doc.RootElement;
+                return new AppTheme
+                {
+                    Name = "Custom",
+                    WindowBg = ParseBrush(root, "WindowBg", Brushes.White),
+                    PanelBg = ParseBrush(root, "PanelBg", Brushes.WhiteSmoke),
+                    InputBg = ParseBrush(root, "InputBg", Brushes.White),
+                    TextFg = ParseBrush(root, "TextFg", Brushes.Black),
+                    Accent = ParseBrush(root, "Accent", Brushes.SteelBlue),
+                    Border = ParseBrush(root, "Border", Brushes.LightGray),
+                    GraphNodeStroke = ParseBrush(root, "GraphNodeStroke", Brushes.Gray),
+                    GraphNodeCenter = ParseBrush(root, "GraphNodeCenter", Brushes.Black),
+                    GraphLine = ParseBrush(root, "GraphLine", Brushes.Gray)
+                };
+            }
+            catch { return AppTheme.Dark; }
+        }
+
+        private static Brush ParseBrush(JsonElement root, string key, Brush fallback)
+        {
+            if (!root.TryGetProperty(key, out var el)) return fallback;
+            var hex = el.GetString();
+            if (string.IsNullOrEmpty(hex)) return fallback;
+            hex = hex.TrimStart('#');
+            if (hex.Length == 6)
+            {
+                var r = Convert.ToByte(hex[..2], 16);
+                var g = Convert.ToByte(hex.Substring(2, 2), 16);
+                var b = Convert.ToByte(hex.Substring(4, 2), 16);
+                return new SolidColorBrush(Color.FromRgb(r, g, b));
+            }
+            return fallback;
+        }
+
+        private void ThemeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (ThemeCombo.SelectedItem == null) return;
+            ApplyTheme(GetCurrentTheme());
+            SavePersistedData();
+        }
+
+        private void ApplyTheme(AppTheme theme)
+        {
+            Resources["ThemeWindowBg"] = theme.WindowBg;
+            Resources["ThemePanelBg"] = theme.PanelBg;
+            Resources["ThemeInputBg"] = theme.InputBg;
+            Resources["ThemeTextFg"] = theme.TextFg;
+            Resources["ThemeAccent"] = theme.Accent;
+            Resources["ThemeBorder"] = theme.Border;
+            Resources["ThemeGraphBg"] = theme.PanelBg;
+            _currentTheme = theme;
+            if (MainTabControl.SelectedIndex == 1)
+                Dispatcher.BeginInvoke(() => RenderGraph());
+        }
+
+        private AppTheme _currentTheme = AppTheme.Light;
+
+        private static string PersonKey(Person p) => $"{p.Email}|{p.Phone}";
+        private static string ConnectionKey(string keyA, string keyB) =>
+            string.CompareOrdinal(keyA, keyB) <= 0 ? $"{keyA}~~{keyB}" : $"{keyB}~~{keyA}";
+
+        private void PushGraphUndoSnapshot()
+        {
+            var snap = new GraphStateSnapshot
+            {
+                Entities = _graphEntities
+                    .Select(p => new Person { Name = p.Name, Email = p.Email, Phone = p.Phone, Country = p.Country })
+                    .ToList(),
+                NodePositions = _graphNodePositions.ToDictionary(kv => kv.Key, kv => kv.Value),
+                ManualConnections = _manualGraphConnections.ToHashSet(),
+                SelectedNodeKeys = _selectedGraphNodeKeys.ToHashSet(),
+                SelectedConnectionKey = _selectedGraphConnectionKey,
+                Zoom = _graphZoom,
+                OffsetX = _graphOffsetX,
+                OffsetY = _graphOffsetY
+            };
+
+            _graphUndoStack.Push(snap);
+            while (_graphUndoStack.Count > 20)
+            {
+                // cap memory for undo history
+                var temp = _graphUndoStack.ToList();
+                temp.RemoveAt(temp.Count - 1);
+                _graphUndoStack.Clear();
+                for (int i = temp.Count - 1; i >= 0; i--) _graphUndoStack.Push(temp[i]);
+            }
+        }
+
+        private void RestoreGraphSnapshot(GraphStateSnapshot snapshot)
+        {
+            _graphEntities.Clear();
+            _graphEntities.AddRange(snapshot.Entities.Select(p => new Person
+            {
+                Name = p.Name, Email = p.Email, Phone = p.Phone, Country = p.Country
+            }));
+            _graphNodePositions.Clear();
+            foreach (var kv in snapshot.NodePositions) _graphNodePositions[kv.Key] = kv.Value;
+            _manualGraphConnections.Clear();
+            foreach (var c in snapshot.ManualConnections) _manualGraphConnections.Add(c);
+            _selectedGraphNodeKeys.Clear();
+            foreach (var key in snapshot.SelectedNodeKeys) _selectedGraphNodeKeys.Add(key);
+            _selectedGraphConnectionKey = snapshot.SelectedConnectionKey;
+            _graphZoom = snapshot.Zoom;
+            _graphOffsetX = snapshot.OffsetX;
+            _graphOffsetY = snapshot.OffsetY;
+        }
+
+        private string DataFilePath => System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, DataFileName);
+
+        private void LoadPersistedData()
+        {
+            try
+            {
+                if (!File.Exists(DataFilePath)) return;
+                var json = File.ReadAllText(DataFilePath);
+                var doc = JsonDocument.Parse(json);
+                var root = doc.RootElement;
+
+                if (root.TryGetProperty("entityNotes", out var notesEl))
+                    foreach (var prop in notesEl.EnumerateObject())
+                        _entityNotes[prop.Name] = prop.Value.GetString() ?? "";
+
+                if (root.TryGetProperty("entityTags", out var tagsEl))
+                    foreach (var prop in tagsEl.EnumerateObject())
+                        _entityTags[prop.Name] = prop.Value.EnumerateArray().Select(el => el.GetString() ?? "").ToList();
+
+                if (root.TryGetProperty("searchHistory", out var histEl))
+                {
+                    _searchHistory.Clear();
+                    foreach (var el in histEl.EnumerateArray())
+                    {
+                        var s = el.GetString();
+                        if (!string.IsNullOrWhiteSpace(s)) _searchHistory.Add(s);
+                    }
+                }
+
+                if (root.TryGetProperty("theme", out var themeEl))
+                {
+                    _savedThemeName = themeEl.GetString();
+                }
+            }
+            catch { }
+        }
+
+        private string? _savedThemeName;
+
+        private void SavePersistedData()
+        {
+            try
+            {
+                var obj = new Dictionary<string, object>
+                {
+                    ["entityNotes"] = _entityNotes,
+                    ["entityTags"] = _entityTags,
+                    ["searchHistory"] = _searchHistory.TakeLast(20).ToList(),
+                    ["theme"] = ThemeCombo.SelectedItem?.ToString() ?? "Light"
+                };
+                var json = JsonSerializer.Serialize(obj, new JsonSerializerOptions { WriteIndented = true });
+                File.WriteAllText(DataFilePath, json);
+            }
+            catch { }
+        }
+
+        private string? FindDatabaseTxtPath()
+        {
+            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+            string preferred = System.IO.Path.Combine(baseDir, "db.txt");
+            if (File.Exists(preferred)) return preferred;
+            var newestTxt = new DirectoryInfo(baseDir)
+                .GetFiles("*.txt", SearchOption.TopDirectoryOnly)
+                .OrderByDescending(f => f.LastWriteTimeUtc)
+                .FirstOrDefault();
+            return newestTxt?.FullName;
+        }
+
+        private void LoadDatabase()
+        {
+            _allPeople.Clear();
+            try
+            {
+                _dbPath = FindDatabaseTxtPath();
+                if (string.IsNullOrWhiteSpace(_dbPath) || !File.Exists(_dbPath))
+                {
+                    StatusText.Text = $"No .txt database found in: {AppDomain.CurrentDomain.BaseDirectory}";
+                    ClearDetails();
+                    RelatedList.ItemsSource = null;
+                    PeopleGrid.ItemsSource = null;
+                    return;
+                }
+
+                using var reader = new StreamReader(_dbPath);
+                string? line;
+                bool first = true;
+                while ((line = reader.ReadLine()) != null)
+                {
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+                    var fields = SplitCsvLine(line);
+                    if (fields.Count == 0) continue;
+
+                    if (first)
+                    {
+                        first = false;
+                        if (fields.Count >= 4 &&
+                            fields[0].Equals("Name", StringComparison.OrdinalIgnoreCase) &&
+                            fields[1].Equals("Email", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                    }
+
+                    if (fields.Count < 4) continue;
+
+                    _allPeople.Add(new Person
+                    {
+                        Name = fields[0],
+                        Email = fields[1],
+                        Phone = fields[2],
+                        Country = fields[3]
+                    });
+                }
+
+                StatusText.Text = $"Loaded {_allPeople.Count} records from: {_dbPath}";
+            }
+            catch (Exception ex)
+            {
+                StatusText.Text = "Error loading DB.";
+                MessageBox.Show(ex.Message, "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        private static List<string> SplitCsvLine(string line)
+        {
+            var parts = line.Split(',');
+            return parts.Select(p => p.Trim()).ToList();
+        }
+
+        private void ApplyFilters()
+        {
+            if (_allPeople.Count == 0)
+            {
+                PeopleGrid.ItemsSource = null;
+                ClearDetails();
+                RelatedList.ItemsSource = null;
+                StatusText.Text = _dbPath == null ? StatusText.Text : $"Loaded 0 records from: {_dbPath}";
+                return;
+            }
+
+            string globalQ = (GlobalSearchBox.Text ?? "").Trim().ToLowerInvariant();
+            string nameQ = (NameFilterBox.Text ?? "").Trim().ToLowerInvariant();
+            string emailQ = (EmailFilterBox.Text ?? "").Trim().ToLowerInvariant();
+            string phoneQ = (PhoneFilterBox.Text ?? "").Trim();
+            string countryQ = (CountryFilterBox.Text ?? "").Trim().ToLowerInvariant();
+
+            if (!string.IsNullOrEmpty(globalQ) && !_searchHistory.Contains(globalQ))
+            {
+                _searchHistory.Add(globalQ);
+                while (_searchHistory.Count > 20) _searchHistory.RemoveAt(0);
+            }
+
+            var filtered = _allPeople.Where(p =>
+            {
+                bool ok = (string.IsNullOrEmpty(nameQ) || p.Name.ToLowerInvariant().Contains(nameQ)) &&
+                         (string.IsNullOrEmpty(emailQ) || p.Email.ToLowerInvariant().Contains(emailQ)) &&
+                         (string.IsNullOrEmpty(phoneQ) || p.Phone.Contains(phoneQ)) &&
+                         (string.IsNullOrEmpty(countryQ) || p.Country.ToLowerInvariant().Contains(countryQ));
+                if (!ok) return false;
+                if (string.IsNullOrEmpty(globalQ)) return true;
+                var combined = (p.Name + " " + p.Email + " " + p.Phone + " " + p.Country).ToLowerInvariant();
+                return combined.Contains(globalQ);
+            }).ToList();
+
+            PeopleGrid.ItemsSource = filtered;
+            StatusText.Text = $"Showing {filtered.Count} / {_allPeople.Count} records.";
+
+            if (filtered.Count > 0)
+            {
+                PeopleGrid.SelectedIndex = 0;
+                if (PeopleGrid.SelectedItem is Person p)
+                {
+                    _selectedPerson = p;
+                    UpdateDetails(p);
+                    UpdateRelated(p);
+                    UpdateTagButtons(p);
+                }
+            }
+            else
+            {
+                ClearDetails();
+                RelatedList.ItemsSource = null;
+                TagButtonsPanel.Children.Clear();
+                _selectedPerson = null;
+            }
+        }
+
+        private void FilterChanged(object sender, TextChangedEventArgs e) => ApplyFilters();
+
+        private void ClearFilters_Click(object sender, RoutedEventArgs e)
+        {
+            NameFilterBox.Text = string.Empty;
+            EmailFilterBox.Text = string.Empty;
+            PhoneFilterBox.Text = string.Empty;
+            CountryFilterBox.Text = string.Empty;
+            GlobalSearchBox.Text = string.Empty;
+            ApplyFilters();
+        }
+
+        private void ReloadDb_Click(object sender, RoutedEventArgs e)
+        {
+            LoadDatabase();
+            ApplyFilters();
+        }
+
+        private void SearchHistory_Click(object sender, RoutedEventArgs e)
+        {
+            if (_searchHistory.Count == 0)
+            {
+                MessageBox.Show("No search history yet.", "Search History", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            var menu = new ContextMenu();
+            foreach (var term in _searchHistory.AsEnumerable().Reverse().Take(10))
+            {
+                var item = new MenuItem { Header = term };
+                item.Click += (_, __) => { GlobalSearchBox.Text = term; ApplyFilters(); };
+                menu.Items.Add(item);
+            }
+            menu.PlacementTarget = (UIElement)sender;
+            menu.IsOpen = true;
+        }
+
+        private void Stats_Click(object sender, RoutedEventArgs e)
+        {
+            if (_allPeople.Count == 0)
+            {
+                MessageBox.Show("No data loaded.", "Stats", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+
+            var byCountry = _allPeople.GroupBy(p => p.Country).OrderByDescending(g => g.Count()).ToList();
+            var topDomains = _allPeople
+                .GroupBy(p => ExtractEmailDomain(p.Email))
+                .Where(g => !string.IsNullOrEmpty(g.Key))
+                .OrderByDescending(g => g.Count())
+                .Take(10)
+                .ToList();
+
+            var lines = new List<string>
+            {
+                $"Total records: {_allPeople.Count}",
+                "",
+                "By country:"
+            };
+            foreach (var g in byCountry) lines.Add($"  {g.Key}: {g.Count()}");
+            lines.Add("");
+            lines.Add("Top email domains:");
+            foreach (var g in topDomains) lines.Add($"  {g.Key}: {g.Count()}");
+            MessageBox.Show(string.Join(Environment.NewLine, lines), "Stats", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+
+        private void PeopleGrid_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (PeopleGrid.SelectedItem is Person p)
+            {
+                _selectedPerson = p;
+                UpdateDetails(p);
+                UpdateRelated(p);
+                UpdateTagButtons(p);
+                NotesBox.Text = _entityNotes.TryGetValue(PersonKey(p), out var n) ? n : "";
+            }
+        }
+
+        private void UpdateDetails(Person p)
+        {
+            DetailName.Text = p.Name;
+            DetailEmail.Text = p.Email;
+            DetailPhone.Text = p.Phone;
+            DetailCountry.Text = p.Country;
+
+            string domain = ExtractEmailDomain(p.Email);
+            DetailDomain.Text = string.IsNullOrEmpty(domain)
+                ? "Domain: (none)"
+                : $"Domain: {domain}  -  {CountByDomain(domain)} entities";
+
+            string phoneCluster = ExtractPhoneCluster(p.Phone);
+            DetailPhoneCluster.Text = string.IsNullOrEmpty(phoneCluster)
+                ? "Phone cluster: (none)"
+                : $"Phone cluster: {phoneCluster}  -  {CountByPhoneCluster(phoneCluster)} entities";
+        }
+
+        private void ClearDetails()
+        {
+            DetailName.Text = "(no selection)";
+            DetailEmail.Text = DetailPhone.Text = DetailCountry.Text = string.Empty;
+            DetailDomain.Text = DetailPhoneCluster.Text = string.Empty;
+            NotesBox.Text = string.Empty;
+            TagButtonsPanel.Children.Clear();
+            _selectedPerson = null;
+        }
+
+        private void UpdateTagButtons(Person p)
+        {
+            TagButtonsPanel.Children.Clear();
+            var key = PersonKey(p);
+            var current = _entityTags.TryGetValue(key, out var tags) ? tags : new List<string>();
+
+            foreach (var tag in TagOptions)
+            {
+                var btn = new Button
+                {
+                    Content = tag,
+                    Margin = new Thickness(0, 0, 4, 0)
+                };
+                if (current.Contains(tag))
+                    btn.FontWeight = FontWeights.Bold;
+                var t = tag;
+                btn.Click += (_, __) =>
+                {
+                    if (!_entityTags.ContainsKey(key)) _entityTags[key] = new List<string>();
+                    var list = _entityTags[key];
+                    if (list.Contains(t))
+                        list.Remove(t);
+                    else
+                        list.Add(t);
+                    SavePersistedData();
+                    UpdateTagButtons(p);
+                };
+                TagButtonsPanel.Children.Add(btn);
+            }
+        }
+
+        private void NotesBox_LostFocus(object sender, RoutedEventArgs e)
+        {
+            if (_selectedPerson == null) return;
+            var key = PersonKey(_selectedPerson);
+            var text = (NotesBox.Text ?? "").Trim();
+            if (string.IsNullOrEmpty(text))
+                _entityNotes.Remove(key);
+            else
+                _entityNotes[key] = text;
+            SavePersistedData();
+        }
+
+        private static string ExtractEmailDomain(string email)
+        {
+            if (string.IsNullOrWhiteSpace(email)) return string.Empty;
+            var at = email.IndexOf('@');
+            return at >= 0 && at < email.Length - 1 ? email[(at + 1)..].Trim().ToLowerInvariant() : string.Empty;
+        }
+
+        private static string ExtractPhoneCluster(string phone)
+        {
+            if (string.IsNullOrWhiteSpace(phone)) return string.Empty;
+            var cleaned = phone.Replace(" ", string.Empty);
+            if (cleaned.StartsWith("+") && cleaned.Length >= 6) return cleaned[..5];
+            return cleaned.Length >= 3 ? cleaned[..3] : cleaned;
+        }
+
+        private int CountByDomain(string domain) =>
+            _allPeople.Count(p => ExtractEmailDomain(p.Email).Equals(domain, StringComparison.OrdinalIgnoreCase));
+
+        private int CountByPhoneCluster(string cluster) =>
+            _allPeople.Count(p => ExtractPhoneCluster(p.Phone).Equals(cluster, StringComparison.OrdinalIgnoreCase));
+
+        private void UpdateRelated(Person center)
+        {
+            string domain = ExtractEmailDomain(center.Email);
+            string cluster = ExtractPhoneCluster(center.Phone);
+            var related = _allPeople
+                .Where(p => !ReferenceEquals(p, center) &&
+                    (ExtractEmailDomain(p.Email).Equals(domain, StringComparison.OrdinalIgnoreCase) ||
+                     ExtractPhoneCluster(p.Phone).Equals(cluster, StringComparison.OrdinalIgnoreCase)))
+                .Take(100)
+                .ToList();
+            RelatedList.ItemsSource = related;
+        }
+
+        private void AddToInvestigation_Click(object sender, RoutedEventArgs e)
+        {
+            if (PeopleGrid.SelectedItem is Person p) AddToInvestigation(p);
+        }
+
+        private void AddToGraph_Click(object sender, RoutedEventArgs e)
+        {
+            if (PeopleGrid.SelectedItem is Person p)
+            {
+                AddPersonToGraph(p);
+            }
+        }
+
+        private void AddSelectedToGraph_Click(object sender, RoutedEventArgs e)
+        {
+            foreach (Person p in PeopleGrid.SelectedItems)
+            {
+                AddPersonToGraph(p);
+            }
+            if (_graphEntities.Count > 0)
+            {
+                MainTabControl.SelectedIndex = 1;
+                Dispatcher.BeginInvoke(() => RenderGraph());
+            }
+        }
+
+        private void AddPersonToGraph(Person p)
+        {
+            if (_graphEntities.Any(x => x.Email.Equals(p.Email, StringComparison.OrdinalIgnoreCase) && x.Phone == p.Phone))
+                return;
+            _graphEntities.Add(p);
+            MainTabControl.SelectedIndex = 1;
+            Dispatcher.BeginInvoke(() => RenderGraph());
+            StatusText.Text = $"Added to graph. {_graphEntities.Count} entities on graph.";
+        }
+
+        private void RelatedList_MouseRightButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            var listBox = (ListBox)sender;
+            var dep = e.OriginalSource as System.Windows.DependencyObject;
+            while (dep != null)
+            {
+                var item = ItemsControl.ContainerFromElement(listBox, dep) as ListBoxItem;
+                if (item != null && item.DataContext is Person p)
+                {
+                    var menu = new ContextMenu();
+                    var addItem = new MenuItem { Header = "Add to Graph" };
+                    addItem.Click += (_, __) => AddPersonToGraph(p);
+                    menu.Items.Add(addItem);
+                    addItem = new MenuItem { Header = "Add to Investigation" };
+                    addItem.Click += (_, __) => AddToInvestigation(p);
+                    menu.Items.Add(addItem);
+                    menu.PlacementTarget = listBox;
+                    menu.IsOpen = true;
+                    break;
+                }
+                dep = VisualTreeHelper.GetParent(dep);
+            }
+        }
+
+        private void ClearGraph_Click(object sender, RoutedEventArgs e)
+        {
+            _graphEntities.Clear();
+            _graphNodePositions.Clear();
+            _manualGraphConnections.Clear();
+            _selectedGraphNodeKeys.Clear();
+            _selectedGraphConnectionKey = null;
+            RenderGraph();
+            StatusText.Text = "Graph cleared.";
+        }
+
+        private void GraphLayoutRadial_Click(object sender, RoutedEventArgs e)
+        {
+            if (_graphEntities.Count == 0)
+            {
+                StatusText.Text = "No graph nodes to layout.";
+                return;
+            }
+
+            double radius = 140;
+            for (int i = 0; i < _graphEntities.Count; i++)
+            {
+                double angle = 2 * Math.PI * i / Math.Max(1, _graphEntities.Count);
+                _graphNodePositions[PersonKey(_graphEntities[i])] = new Point(radius * Math.Cos(angle), radius * Math.Sin(angle));
+            }
+            RenderGraph();
+            StatusText.Text = "Applied radial layout.";
+        }
+
+        private void GraphLayoutRandom_Click(object sender, RoutedEventArgs e)
+        {
+            if (_graphEntities.Count == 0)
+            {
+                StatusText.Text = "No graph nodes to layout.";
+                return;
+            }
+
+            var rnd = new Random();
+            for (int i = 0; i < _graphEntities.Count; i++)
+            {
+                _graphNodePositions[PersonKey(_graphEntities[i])] = new Point(rnd.Next(-180, 181), rnd.Next(-140, 141));
+            }
+            RenderGraph();
+            StatusText.Text = "Applied random layout.";
+        }
+
+        private void GraphVisibilityToggle_Changed(object sender, RoutedEventArgs e)
+        {
+            if (ShowAutoConnectionsCheck == null || ShowManualConnectionsCheck == null)
+                return;
+            _showAutoConnections = ShowAutoConnectionsCheck.IsChecked == true;
+            _showManualConnections = ShowManualConnectionsCheck.IsChecked == true;
+            if (GraphCanvas == null) return;
+            RenderGraph();
+        }
+
+        private void GraphSearchBox_TextChanged(object sender, TextChangedEventArgs e)
+        {
+            if (GraphCanvas == null) return;
+            RenderGraph();
+        }
+
+        private void AddSelectedToInvestigation_Click(object sender, RoutedEventArgs e)
+        {
+            var selected = PeopleGrid.SelectedItems.Cast<Person>().ToList();
+            int added = 0;
+            foreach (var p in selected)
+            {
+                if (!_investigation.Any(x => x.Email.Equals(p.Email, StringComparison.OrdinalIgnoreCase) && x.Phone == p.Phone))
+                {
+                    _investigation.Add(p);
+                    added++;
+                    LogActivity($"Added {p.Name} to investigation");
+                }
+            }
+            RefreshInvestigationList();
+            StatusText.Text = added > 0 ? $"Added {added} to investigation. Total: {_investigation.Count}." : "No new entities added.";
+        }
+
+        private void PeopleGrid_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+        {
+            if (PeopleGrid.SelectedItem is Person p) AddToInvestigation(p);
+        }
+
+        private void AddToInvestigation(Person p)
+        {
+            if (_investigation.Any(x => x.Email.Equals(p.Email, StringComparison.OrdinalIgnoreCase) && x.Phone == p.Phone))
+            {
+                StatusText.Text = "Already on investigation board.";
+                return;
+            }
+            _investigation.Add(p);
+            LogActivity($"Added {p.Name} to investigation");
+            RefreshInvestigationList();
+            RefreshActivityList();
+            StatusText.Text = $"Investigation: {_investigation.Count} entities.";
+        }
+
+        private void LogActivity(string msg)
+        {
+            _activityEvents.Insert(0, $"[{DateTime.Now:HH:mm:ss}] {msg}");
+            while (_activityEvents.Count > 100) _activityEvents.RemoveAt(_activityEvents.Count - 1);
+        }
+
+        private void RefreshActivityList()
+        {
+            ActivityList.ItemsSource = null;
+            ActivityList.ItemsSource = _activityEvents;
+        }
+
+        private void ClearInvestigation_Click(object sender, RoutedEventArgs e)
+        {
+            _investigation.Clear();
+            LogActivity("Cleared investigation");
+            RefreshInvestigationList();
+            RefreshActivityList();
+            StatusText.Text = "Investigation cleared.";
+        }
+
+        private void RefreshInvestigationList()
+        {
+            InvestigationList.ItemsSource = null;
+            InvestigationList.ItemsSource = _investigation.ToList();
+        }
+
+        private void ExportInvestigation_Click(object sender, RoutedEventArgs e)
+        {
+            if (_investigation.Count == 0)
+            {
+                MessageBox.Show("Investigation is empty.", "Export", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+
+            var dialog = new SaveFileDialog
+            {
+                Title = "Export Investigation",
+                Filter = "Text files (*.txt)|*.txt|CSV files (*.csv)|*.csv|JSON files (*.json)|*.json|All files (*.*)|*.*",
+                FileName = "investigation.txt"
+            };
+
+            if (dialog.ShowDialog() != true) return;
+
+            try
+            {
+                var ext = System.IO.Path.GetExtension(dialog.FileName).ToLowerInvariant();
+                if (ext == ".csv")
+                {
+                    var sb = new StringBuilder();
+                    sb.AppendLine("Name,Email,Phone,Country");
+                    foreach (var p in _investigation)
+                        sb.AppendLine($"{EscapeCsv(p.Name)},{EscapeCsv(p.Email)},{EscapeCsv(p.Phone)},{EscapeCsv(p.Country)}");
+                    File.WriteAllText(dialog.FileName, sb.ToString());
+                }
+                else if (ext == ".json")
+                {
+                    var list = _investigation.Select(p => new Dictionary<string, string>
+                    {
+                        ["Name"] = p.Name, ["Email"] = p.Email, ["Phone"] = p.Phone, ["Country"] = p.Country
+                    }).ToList();
+                    var json = JsonSerializer.Serialize(new { ExportedAt = DateTime.Now, Entities = list }, new JsonSerializerOptions { WriteIndented = true });
+                    File.WriteAllText(dialog.FileName, json);
+                }
+                else
+                {
+                    var sb = new StringBuilder();
+                    sb.AppendLine("Sentinel Apex Investigation Export");
+                    sb.AppendLine($"Exported at: {DateTime.Now}");
+                    sb.AppendLine();
+                    foreach (var p in _investigation)
+                    {
+                        sb.AppendLine($"Name: {p.Name}");
+                        sb.AppendLine($"Email: {p.Email}");
+                        sb.AppendLine($"Phone: {p.Phone}");
+                        sb.AppendLine($"Country: {p.Country}");
+                        sb.AppendLine();
+                    }
+                    File.WriteAllText(dialog.FileName, sb.ToString());
+                }
+                StatusText.Text = $"Exported to {dialog.FileName}";
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(ex.Message, "Export Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        private static string EscapeCsv(string s) => s.Contains(',') || s.Contains('"') ? $"\"{s.Replace("\"", "\"\"")}\"" : s;
+
+        private void SaveWorkspace_Click(object sender, RoutedEventArgs e)
+        {
+            var dialog = new SaveFileDialog
+            {
+                Title = "Save Workspace",
+                Filter = "Workspace files (*.workspace.json)|*.workspace.json|All files (*.*)|*.*",
+                FileName = "workspace.workspace.json"
+            };
+            if (dialog.ShowDialog() != true) return;
+
+            try
+            {
+                var entities = _investigation.Select(p => new[] { p.Name, p.Email, p.Phone, p.Country }).ToList();
+                var graphEntities = _graphEntities.Select(p => new[] { p.Name, p.Email, p.Phone, p.Country }).ToList();
+                var graphPositions = _graphNodePositions.ToDictionary(
+                    kv => kv.Key,
+                    kv => new[] { kv.Value.X, kv.Value.Y });
+                var ws = new Dictionary<string, object>
+                {
+                    ["SavedAt"] = DateTime.Now.ToString("O"),
+                    ["Investigation"] = entities,
+                    ["Notes"] = _entityNotes,
+                    ["Tags"] = _entityTags,
+                    ["Activity"] = _activityEvents.Take(50).ToList(),
+                    ["GraphEntities"] = graphEntities,
+                    ["GraphPositions"] = graphPositions,
+                    ["GraphManualConnections"] = _manualGraphConnections.ToList(),
+                    ["GraphView"] = new Dictionary<string, object>
+                    {
+                        ["Zoom"] = _graphZoom,
+                        ["OffsetX"] = _graphOffsetX,
+                        ["OffsetY"] = _graphOffsetY,
+                        ["ShowAutoConnections"] = _showAutoConnections,
+                        ["ShowManualConnections"] = _showManualConnections
+                    }
+                };
+                File.WriteAllText(dialog.FileName, JsonSerializer.Serialize(ws, new JsonSerializerOptions { WriteIndented = true }));
+                StatusText.Text = $"Workspace saved to {dialog.FileName}";
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(ex.Message, "Save Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        private void LoadWorkspace_Click(object sender, RoutedEventArgs e)
+        {
+            var dialog = new OpenFileDialog
+            {
+                Title = "Load Workspace",
+                Filter = "Workspace files (*.workspace.json)|*.workspace.json|All files (*.*)|*.*"
+            };
+            if (dialog.ShowDialog() != true) return;
+
+            try
+            {
+                var json = File.ReadAllText(dialog.FileName);
+                var doc = JsonDocument.Parse(json);
+                var root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object)
+                {
+                    MessageBox.Show("Invalid workspace file format.", "Load Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                    return;
+                }
+
+                _investigation.Clear();
+                if (root.TryGetProperty("Investigation", out var invEl) && invEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var arr in invEl.EnumerateArray())
+                    {
+                        if (arr.ValueKind != JsonValueKind.Array) continue;
+                        var parts = arr.EnumerateArray().Select(el => el.GetString() ?? "").ToArray();
+                        if (parts.Length >= 4)
+                        {
+                            var match = _allPeople.FirstOrDefault(p =>
+                                p.Email.Equals(parts[1], StringComparison.OrdinalIgnoreCase) && p.Phone == parts[2]);
+                            if (match != null) _investigation.Add(match);
+                            else _investigation.Add(new Person { Name = parts[0], Email = parts[1], Phone = parts[2], Country = parts[3] });
+                        }
+                    }
+                }
+
+                if (root.TryGetProperty("Notes", out var notesEl) && notesEl.ValueKind == JsonValueKind.Object)
+                {
+                    _entityNotes.Clear();
+                    foreach (var prop in notesEl.EnumerateObject())
+                        _entityNotes[prop.Name] = prop.Value.GetString() ?? "";
+                }
+
+                if (root.TryGetProperty("Tags", out var tagsEl) && tagsEl.ValueKind == JsonValueKind.Object)
+                {
+                    _entityTags.Clear();
+                    foreach (var prop in tagsEl.EnumerateObject())
+                    {
+                        if (prop.Value.ValueKind == JsonValueKind.Array)
+                            _entityTags[prop.Name] = prop.Value.EnumerateArray().Select(el => el.GetString() ?? "").ToList();
+                    }
+                }
+
+                if (root.TryGetProperty("Activity", out var actEl) && actEl.ValueKind == JsonValueKind.Array)
+                {
+                    _activityEvents.Clear();
+                    foreach (var el in actEl.EnumerateArray())
+                    {
+                        var s = el.GetString();
+                        if (!string.IsNullOrWhiteSpace(s)) _activityEvents.Add(s);
+                    }
+                }
+
+                _graphEntities.Clear();
+                if (root.TryGetProperty("GraphEntities", out var graphEntitiesEl) && graphEntitiesEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var arr in graphEntitiesEl.EnumerateArray())
+                    {
+                        if (arr.ValueKind != JsonValueKind.Array) continue;
+                        var parts = arr.EnumerateArray().Select(el => el.GetString() ?? "").ToArray();
+                        if (parts.Length >= 4)
+                        {
+                            var match = _allPeople.FirstOrDefault(p =>
+                                p.Email.Equals(parts[1], StringComparison.OrdinalIgnoreCase) && p.Phone == parts[2]);
+                            if (match != null) _graphEntities.Add(match);
+                            else _graphEntities.Add(new Person { Name = parts[0], Email = parts[1], Phone = parts[2], Country = parts[3] });
+                        }
+                    }
+                }
+
+                _graphNodePositions.Clear();
+                if (root.TryGetProperty("GraphPositions", out var graphPosEl) && graphPosEl.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (var prop in graphPosEl.EnumerateObject())
+                    {
+                        if (prop.Value.ValueKind != JsonValueKind.Array) continue;
+                        var arr = prop.Value.EnumerateArray().ToArray();
+                        if (arr.Length >= 2 &&
+                            arr[0].TryGetDouble(out var x) &&
+                            arr[1].TryGetDouble(out var y))
+                        {
+                            _graphNodePositions[prop.Name] = new Point(x, y);
+                        }
+                    }
+                }
+
+                _manualGraphConnections.Clear();
+                if (root.TryGetProperty("GraphManualConnections", out var graphConnEl) && graphConnEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var el in graphConnEl.EnumerateArray())
+                    {
+                        var s = el.GetString();
+                        if (!string.IsNullOrWhiteSpace(s)) _manualGraphConnections.Add(s);
+                    }
+                }
+
+                if (root.TryGetProperty("GraphView", out var graphViewEl) && graphViewEl.ValueKind == JsonValueKind.Object)
+                {
+                    if (graphViewEl.TryGetProperty("Zoom", out var zoomEl) && zoomEl.TryGetDouble(out var zoom))
+                        _graphZoom = Math.Max(0.3, Math.Min(3, zoom));
+                    if (graphViewEl.TryGetProperty("OffsetX", out var oxEl) && oxEl.TryGetDouble(out var ox))
+                        _graphOffsetX = ox;
+                    if (graphViewEl.TryGetProperty("OffsetY", out var oyEl) && oyEl.TryGetDouble(out var oy))
+                        _graphOffsetY = oy;
+                    if (graphViewEl.TryGetProperty("ShowAutoConnections", out var autoEl) &&
+                        (autoEl.ValueKind == JsonValueKind.True || autoEl.ValueKind == JsonValueKind.False))
+                        _showAutoConnections = autoEl.GetBoolean();
+                    if (graphViewEl.TryGetProperty("ShowManualConnections", out var manualEl) &&
+                        (manualEl.ValueKind == JsonValueKind.True || manualEl.ValueKind == JsonValueKind.False))
+                        _showManualConnections = manualEl.GetBoolean();
+                }
+
+                _selectedGraphNodeKeys.Clear();
+                _selectedGraphConnectionKey = null;
+
+                SavePersistedData();
+                RefreshInvestigationList();
+                RefreshActivityList();
+                if (_selectedPerson != null) UpdateTagButtons(_selectedPerson);
+                if (ShowAutoConnectionsCheck != null) ShowAutoConnectionsCheck.IsChecked = _showAutoConnections;
+                if (ShowManualConnectionsCheck != null) ShowManualConnectionsCheck.IsChecked = _showManualConnections;
+                if (MainTabControl.SelectedIndex == 1) RenderGraph();
+                StatusText.Text = $"Workspace loaded. Investigation: {_investigation.Count} entities.";
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(ex.Message, "Load Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        private void RenderGraph()
+        {
+            if (GraphCanvas == null || GraphHint == null)
+                return;
+            GraphCanvas.Children.Clear();
+            List<(Person p, double x, double y)> nodes;
+            Person? center = null;
+
+            if (_graphEntities.Count > 0)
+            {
+                center = _graphEntities[0];
+                nodes = new List<(Person p, double x, double y)>();
+                for (int i = 0; i < _graphEntities.Count; i++)
+                {
+                    var p = _graphEntities[i];
+                    var key = PersonKey(p);
+                    if (_graphNodePositions.TryGetValue(key, out var pos))
+                    {
+                        nodes.Add((p, pos.X, pos.Y));
+                    }
+                    else
+                    {
+                        double angle = 2 * Math.PI * i / Math.Max(1, _graphEntities.Count);
+                        double r = 120;
+                        nodes.Add((p, r * Math.Cos(angle), r * Math.Sin(angle)));
+                        _graphNodePositions[key] = new Point(r * Math.Cos(angle), r * Math.Sin(angle));
+                    }
+                }
+            }
+            else
+            {
+                center = PeopleGrid.SelectedItem as Person ?? _selectedPerson;
+                if (center == null)
+                {
+                    GraphHint.Visibility = Visibility.Visible;
+                    return;
+                }
+                var related = _allPeople
+                    .Where(p => !ReferenceEquals(p, center) &&
+                        (ExtractEmailDomain(p.Email).Equals(ExtractEmailDomain(center.Email), StringComparison.OrdinalIgnoreCase) ||
+                         ExtractPhoneCluster(p.Phone).Equals(ExtractPhoneCluster(center.Phone), StringComparison.OrdinalIgnoreCase)))
+                    .Take(20)
+                    .ToList();
+
+                nodes = new List<(Person p, double x, double y)> { (center, 0, 0) };
+                for (int i = 0; i < related.Count; i++)
+                {
+                    double angle = 2 * Math.PI * i / Math.Max(1, related.Count);
+                    double r = 120;
+                    nodes.Add((related[i], r * Math.Cos(angle), r * Math.Sin(angle)));
+                }
+            }
+
+            GraphHint.Visibility = Visibility.Collapsed;
+
+            double w = Math.Max(400, GraphCanvas.ActualWidth);
+            double h = Math.Max(300, GraphCanvas.ActualHeight);
+            double cx = w / 2 + _graphOffsetX;
+            double cy = h / 2 + _graphOffsetY;
+
+            for (int i = 0; i < nodes.Count; i++)
+            {
+                for (int j = i + 1; j < nodes.Count; j++)
+                {
+                    var (p1, x1, y1) = nodes[i];
+                    var (p2, x2, y2) = nodes[j];
+                    var p1Key = PersonKey(p1);
+                    var p2Key = PersonKey(p2);
+                    var pairKey = ConnectionKey(p1Key, p2Key);
+                    bool autoConnected = ExtractEmailDomain(p1.Email).Equals(ExtractEmailDomain(p2.Email), StringComparison.OrdinalIgnoreCase) ||
+                                        ExtractPhoneCluster(p1.Phone).Equals(ExtractPhoneCluster(p2.Phone), StringComparison.OrdinalIgnoreCase);
+                    bool manualConnected = _manualGraphConnections.Contains(pairKey);
+                    bool connected = (_showAutoConnections && autoConnected) || (_showManualConnections && manualConnected);
+                    if (connected)
+                    {
+                        var line = new Line
+                        {
+                            X1 = cx + x1 * _graphZoom, Y1 = cy + y1 * _graphZoom,
+                            X2 = cx + x2 * _graphZoom, Y2 = cy + y2 * _graphZoom,
+                            Stroke = _selectedGraphConnectionKey == pairKey ? _currentTheme.Accent : (manualConnected ? _currentTheme.Accent : _currentTheme.GraphLine),
+                            StrokeThickness = _selectedGraphConnectionKey == pairKey ? 2.5 : 1,
+                            Tag = pairKey
+                        };
+                        line.MouseLeftButtonDown += GraphConnection_MouseLeftButtonDown;
+                        GraphCanvas.Children.Add(line);
+                    }
+                }
+            }
+
+            foreach (var (p, x, y) in nodes)
+            {
+                var ex = cx + x * _graphZoom;
+                var ey = cy + y * _graphZoom;
+                var nodeKey = PersonKey(p);
+                var search = (GraphSearchBox.Text ?? string.Empty).Trim();
+                bool searchMatch = !string.IsNullOrWhiteSpace(search) &&
+                                   (p.Name.Contains(search, StringComparison.OrdinalIgnoreCase) ||
+                                    p.Email.Contains(search, StringComparison.OrdinalIgnoreCase) ||
+                                    p.Phone.Contains(search, StringComparison.OrdinalIgnoreCase) ||
+                                    p.Country.Contains(search, StringComparison.OrdinalIgnoreCase));
+
+                var ell = new Ellipse { Width = 24, Height = 24, StrokeThickness = 1, Tag = p };
+                ell.Stroke = _graphEntities.Count > 0 && ReferenceEquals(p, _graphEntities[0]) ? _currentTheme.GraphNodeCenter : _currentTheme.GraphNodeStroke;
+                if (_selectedGraphNodeKeys.Contains(nodeKey))
+                {
+                    ell.Fill = _currentTheme.Accent;
+                    ell.StrokeThickness = 2;
+                }
+                else if (searchMatch)
+                {
+                    ell.Fill = Brushes.Gold;
+                    ell.StrokeThickness = 2;
+                }
+                ell.Cursor = Cursors.Hand;
+                ell.MouseLeftButtonDown += GraphNode_MouseLeftButtonDown;
+                ell.MouseRightButtonDown += GraphNode_MouseRightButtonDown;
+
+                Canvas.SetLeft(ell, ex - 12);
+                Canvas.SetTop(ell, ey - 12);
+                GraphCanvas.Children.Add(ell);
+
+                var tb = new TextBlock
+                {
+                    Text = p.Name.Length > 12 ? p.Name[..12] + "..." : p.Name,
+                    FontSize = 10,
+                    Foreground = _currentTheme.TextFg,
+                    Tag = p
+                };
+                tb.MouseLeftButtonDown += GraphNode_MouseLeftButtonDown;
+                tb.MouseRightButtonDown += GraphNode_MouseRightButtonDown;
+                tb.Cursor = Cursors.Hand;
+
+                Canvas.SetLeft(tb, ex - 40);
+                Canvas.SetTop(tb, ey + 14);
+                GraphCanvas.Children.Add(tb);
+            }
+        }
+
+        private void GraphNode_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            if (sender is FrameworkElement fe && fe.Tag is Person p)
+            {
+                e.Handled = true;
+                var nodeKey = PersonKey(p);
+                if ((Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control)
+                {
+                    if (_selectedGraphNodeKeys.Contains(nodeKey))
+                        _selectedGraphNodeKeys.Remove(nodeKey);
+                    else
+                        _selectedGraphNodeKeys.Add(nodeKey);
+                }
+                else
+                {
+                    if (_selectedGraphNodeKeys.Count == 1 && !_selectedGraphNodeKeys.Contains(nodeKey))
+                    {
+                        _selectedGraphNodeKeys.Add(nodeKey);
+                    }
+                    else
+                    {
+                        _selectedGraphNodeKeys.Clear();
+                        _selectedGraphNodeKeys.Add(nodeKey);
+                    }
+                }
+
+                _selectedGraphConnectionKey = null;
+                TryCreateConnectionFromSelection();
+                _graphDraggingNode = p;
+                var pos = e.GetPosition(GraphCanvas);
+                var key = PersonKey(p);
+                if (_graphNodePositions.TryGetValue(key, out var nodePos))
+                {
+                    double w = Math.Max(400, GraphCanvas.ActualWidth);
+                    double h = Math.Max(300, GraphCanvas.ActualHeight);
+                    double cx = w / 2 + _graphOffsetX;
+                    double cy = h / 2 + _graphOffsetY;
+                    double ex = cx + nodePos.X * _graphZoom;
+                    double ey = cy + nodePos.Y * _graphZoom;
+                    _graphNodeDragOffset = new Point(pos.X - ex, pos.Y - ey);
+                }
+                else
+                {
+                    _graphNodeDragOffset = new Point(12, 12);
+                }
+                GraphCanvas.CaptureMouse();
+                RenderGraph();
+            }
+        }
+
+        private void GraphConnection_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            if (sender is Line line && line.Tag is string connectionKey)
+            {
+                e.Handled = true;
+                _selectedGraphConnectionKey = connectionKey;
+                _selectedGraphNodeKeys.Clear();
+                RenderGraph();
+            }
+        }
+
+        private void GraphNode_MouseRightButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            if (sender is FrameworkElement fe && fe.Tag is Person p && _graphEntities.Count > 0)
+            {
+                e.Handled = true;
+                var menu = new ContextMenu();
+                var removeItem = new MenuItem { Header = "Remove from Graph" };
+                removeItem.Click += (_, __) =>
+                {
+                    _graphEntities.RemoveAll(x => x.Email.Equals(p.Email, StringComparison.OrdinalIgnoreCase) && x.Phone == p.Phone);
+                    var removeKey = PersonKey(p);
+                    _graphNodePositions.Remove(removeKey);
+                    _selectedGraphNodeKeys.Remove(removeKey);
+                    _manualGraphConnections.RemoveWhere(c => c.Contains(removeKey, StringComparison.Ordinal));
+                    if (_selectedGraphConnectionKey != null && _selectedGraphConnectionKey.Contains(removeKey, StringComparison.Ordinal))
+                        _selectedGraphConnectionKey = null;
+                    RenderGraph();
+                };
+                menu.Items.Add(removeItem);
+                menu.PlacementTarget = fe;
+                menu.IsOpen = true;
+            }
+        }
+
+        private void GraphCanvas_MouseRightButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            if (_graphEntities.Count > 0 && e.OriginalSource == GraphCanvas)
+            {
+                var menu = new ContextMenu();
+                var clearItem = new MenuItem { Header = "Clear Graph" };
+                clearItem.Click += (_, __) => ClearGraph_Click(sender, e);
+                menu.Items.Add(clearItem);
+                menu.PlacementTarget = GraphCanvas;
+                menu.IsOpen = true;
+            }
+        }
+
+        private void GraphCanvas_MouseWheel(object sender, MouseWheelEventArgs e)
+        {
+            _graphZoom = Math.Max(0.3, Math.Min(3, _graphZoom + (e.Delta > 0 ? 0.1 : -0.1)));
+            RenderGraph();
+        }
+
+        private void GraphCanvas_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        {
+            if (e.OriginalSource == GraphCanvas)
+            {
+                var pos = e.GetPosition(GraphCanvas);
+                if ((Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift)
+                {
+                    _graphSelecting = true;
+                    _graphSelectionStart = pos;
+                    _graphSelectionRectVisual = new Rectangle
+                    {
+                        Stroke = _currentTheme.Accent,
+                        StrokeThickness = 1.5,
+                        Fill = new SolidColorBrush(Color.FromArgb(50, 70, 130, 180))
+                    };
+                    Canvas.SetLeft(_graphSelectionRectVisual, pos.X);
+                    Canvas.SetTop(_graphSelectionRectVisual, pos.Y);
+                    GraphCanvas.Children.Add(_graphSelectionRectVisual);
+                    GraphCanvas.CaptureMouse();
+                }
+                else
+                {
+                    _graphDragging = true;
+                    _graphDragStart = pos;
+                    GraphCanvas.CaptureMouse();
+                }
+            }
+        }
+
+        private void GraphCanvas_MouseMove(object sender, MouseEventArgs e)
+        {
+            var pos = e.GetPosition(GraphCanvas);
+
+            if (_graphDraggingNode != null)
+            {
+                double w = Math.Max(400, GraphCanvas.ActualWidth);
+                double h = Math.Max(300, GraphCanvas.ActualHeight);
+                double cx = w / 2 + _graphOffsetX;
+                double cy = h / 2 + _graphOffsetY;
+                double newEx = pos.X - _graphNodeDragOffset.X;
+                double newEy = pos.Y - _graphNodeDragOffset.Y;
+                double newX = (newEx - cx) / _graphZoom;
+                double newY = (newEy - cy) / _graphZoom;
+                _graphNodePositions[PersonKey(_graphDraggingNode)] = new Point(newX, newY);
+                RenderGraph();
+                return;
+            }
+
+            if (_graphSelecting && _graphSelectionRectVisual != null)
+            {
+                double left = Math.Min(_graphSelectionStart.X, pos.X);
+                double top = Math.Min(_graphSelectionStart.Y, pos.Y);
+                double width = Math.Abs(_graphSelectionStart.X - pos.X);
+                double height = Math.Abs(_graphSelectionStart.Y - pos.Y);
+                Canvas.SetLeft(_graphSelectionRectVisual, left);
+                Canvas.SetTop(_graphSelectionRectVisual, top);
+                _graphSelectionRectVisual.Width = width;
+                _graphSelectionRectVisual.Height = height;
+                return;
+            }
+
+            if (_graphDragging)
+            {
+                _graphOffsetX += pos.X - _graphDragStart.X;
+                _graphOffsetY += pos.Y - _graphDragStart.Y;
+                _graphDragStart = pos;
+                RenderGraph();
+            }
+        }
+
+        private void GraphCanvas_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+        {
+            if (_graphSelecting)
+            {
+                var end = e.GetPosition(GraphCanvas);
+                var rect = new Rect(_graphSelectionStart, end);
+                _selectedGraphNodeKeys.Clear();
+                foreach (var p in _graphEntities)
+                {
+                    var screenPos = GetNodeScreenPosition(p);
+                    if (screenPos.HasValue && rect.Contains(screenPos.Value))
+                        _selectedGraphNodeKeys.Add(PersonKey(p));
+                }
+                _selectedGraphConnectionKey = null;
+                _graphSelecting = false;
+                if (_graphSelectionRectVisual != null)
+                    GraphCanvas.Children.Remove(_graphSelectionRectVisual);
+                _graphSelectionRectVisual = null;
+                RenderGraph();
+            }
+            _graphDragging = false;
+            _graphDraggingNode = null;
+            GraphCanvas.ReleaseMouseCapture();
+        }
+
+        private void MainTabControl_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (MainTabControl.SelectedIndex == 1 && GraphCanvas != null)
+                Dispatcher.BeginInvoke(() => RenderGraph());
+        }
+
+        private Point? GetNodeScreenPosition(Person p)
+        {
+            if (!_graphNodePositions.TryGetValue(PersonKey(p), out var nodePos))
+                return null;
+            double w = Math.Max(400, GraphCanvas.ActualWidth);
+            double h = Math.Max(300, GraphCanvas.ActualHeight);
+            double cx = w / 2 + _graphOffsetX;
+            double cy = h / 2 + _graphOffsetY;
+            return new Point(cx + nodePos.X * _graphZoom, cy + nodePos.Y * _graphZoom);
+        }
+
+        private void ConnectSelectedNodes_Click(object sender, RoutedEventArgs e)
+        {
+            if (_selectedGraphNodeKeys.Count != 2)
+            {
+                StatusText.Text = "Select exactly 2 nodes to connect.";
+                return;
+            }
+            TryCreateConnectionFromSelection();
+            RenderGraph();
+        }
+
+        private void DeleteSelectedGraphItem_Click(object sender, RoutedEventArgs e)
+        {
+            if (!string.IsNullOrEmpty(_selectedGraphConnectionKey))
+            {
+                PushGraphUndoSnapshot();
+                if (_manualGraphConnections.Remove(_selectedGraphConnectionKey))
+                    StatusText.Text = "Selected connection deleted.";
+                else
+                    StatusText.Text = "Only manual connections can be deleted.";
+                _selectedGraphConnectionKey = null;
+                RenderGraph();
+                return;
+            }
+
+            if (_selectedGraphNodeKeys.Count > 0)
+            {
+                PushGraphUndoSnapshot();
+                var keys = _selectedGraphNodeKeys.ToList();
+                _graphEntities.RemoveAll(p => keys.Contains(PersonKey(p)));
+                foreach (var key in keys) _graphNodePositions.Remove(key);
+                _manualGraphConnections.RemoveWhere(c => keys.Any(k => c.Contains(k, StringComparison.Ordinal)));
+                _selectedGraphNodeKeys.Clear();
+                _selectedGraphConnectionKey = null;
+                RenderGraph();
+                StatusText.Text = "Selected node(s) deleted from graph.";
+                return;
+            }
+
+            StatusText.Text = "Nothing selected to delete.";
+        }
+
+        private void UndoGraphDelete_Click(object sender, RoutedEventArgs e)
+        {
+            if (_graphUndoStack.Count == 0)
+            {
+                StatusText.Text = "Nothing to undo.";
+                return;
+            }
+
+            var snapshot = _graphUndoStack.Pop();
+            RestoreGraphSnapshot(snapshot);
+            RenderGraph();
+            StatusText.Text = "Undo complete.";
+        }
+
+        private void AddInvestigationToGraph_Click(object sender, RoutedEventArgs e)
+        {
+            int before = _graphEntities.Count;
+            foreach (var p in _investigation)
+                AddPersonToGraph(p);
+            int added = _graphEntities.Count - before;
+            StatusText.Text = added > 0
+                ? $"Added {added} investigation entities to graph."
+                : "No new investigation entities were added.";
+            RenderGraph();
+        }
+
+        private void SelectNeighbors_Click(object sender, RoutedEventArgs e)
+        {
+            if (_selectedGraphNodeKeys.Count == 0)
+            {
+                StatusText.Text = "Select at least one node first.";
+                return;
+            }
+
+            var seed = _graphEntities.Where(p => _selectedGraphNodeKeys.Contains(PersonKey(p))).ToList();
+            var addKeys = new HashSet<string>();
+            foreach (var a in seed)
+            {
+                foreach (var b in _graphEntities)
+                {
+                    if (ReferenceEquals(a, b)) continue;
+                    var aKey = PersonKey(a);
+                    var bKey = PersonKey(b);
+                    var isAuto = ExtractEmailDomain(a.Email).Equals(ExtractEmailDomain(b.Email), StringComparison.OrdinalIgnoreCase) ||
+                                 ExtractPhoneCluster(a.Phone).Equals(ExtractPhoneCluster(b.Phone), StringComparison.OrdinalIgnoreCase);
+                    var isManual = _manualGraphConnections.Contains(ConnectionKey(aKey, bKey));
+                    if (isAuto || isManual) addKeys.Add(bKey);
+                }
+            }
+
+            foreach (var k in addKeys) _selectedGraphNodeKeys.Add(k);
+            _selectedGraphConnectionKey = null;
+            RenderGraph();
+            StatusText.Text = $"Selected neighbors. Total selected: {_selectedGraphNodeKeys.Count}.";
+        }
+
+        private void CenterSelection_Click(object sender, RoutedEventArgs e)
+        {
+            if (_selectedGraphNodeKeys.Count == 0)
+            {
+                StatusText.Text = "Select node(s) to center.";
+                return;
+            }
+
+            var pts = _graphEntities
+                .Where(p => _selectedGraphNodeKeys.Contains(PersonKey(p)))
+                .Select(p => _graphNodePositions.TryGetValue(PersonKey(p), out var pt) ? (Point?)pt : null)
+                .Where(p => p.HasValue)
+                .Select(p => p!.Value)
+                .ToList();
+            if (pts.Count == 0)
+            {
+                StatusText.Text = "No positioned nodes selected.";
+                return;
+            }
+
+            var avgX = pts.Average(p => p.X);
+            var avgY = pts.Average(p => p.Y);
+            _graphOffsetX = -avgX * _graphZoom;
+            _graphOffsetY = -avgY * _graphZoom;
+            RenderGraph();
+            StatusText.Text = "Centered on selection.";
+        }
+
+        private void ExportGraphPng_Click(object sender, RoutedEventArgs e)
+        {
+            if (GraphCanvas == null)
+            {
+                StatusText.Text = "Graph canvas is not ready.";
+                return;
+            }
+
+            var dialog = new SaveFileDialog
+            {
+                Title = "Export Graph as PNG",
+                Filter = "PNG files (*.png)|*.png|All files (*.*)|*.*",
+                FileName = "graph.png"
+            };
+            if (dialog.ShowDialog() != true) return;
+
+            try
+            {
+                var width = (int)Math.Max(1, GraphCanvas.ActualWidth);
+                var height = (int)Math.Max(1, GraphCanvas.ActualHeight);
+                GraphCanvas.Measure(new Size(width, height));
+                GraphCanvas.Arrange(new Rect(new Size(width, height)));
+
+                var bmp = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+                bmp.Render(GraphCanvas);
+                var encoder = new PngBitmapEncoder();
+                encoder.Frames.Add(BitmapFrame.Create(bmp));
+                using var fs = File.Create(dialog.FileName);
+                encoder.Save(fs);
+                StatusText.Text = $"Graph exported to {dialog.FileName}";
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(ex.Message, "Export Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        private void TryCreateConnectionFromSelection()
+        {
+            if (_selectedGraphNodeKeys.Count != 2)
+                return;
+
+            var keys = _selectedGraphNodeKeys.ToList();
+            var connectionKey = ConnectionKey(keys[0], keys[1]);
+            if (_manualGraphConnections.Add(connectionKey))
+                StatusText.Text = "Connection added between selected nodes.";
+            else
+                StatusText.Text = "Those nodes are already connected.";
+        }
+
+        private void MainWindow_PreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            if (MainTabControl.SelectedIndex != 1) return;
+
+            if (e.Key == Key.Delete)
+            {
+                DeleteSelectedGraphItem_Click(this, new RoutedEventArgs());
+                e.Handled = true;
+                return;
+            }
+
+            if ((Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control && e.Key == Key.A)
+            {
+                _selectedGraphNodeKeys.Clear();
+                foreach (var p in _graphEntities)
+                    _selectedGraphNodeKeys.Add(PersonKey(p));
+                _selectedGraphConnectionKey = null;
+                RenderGraph();
+                StatusText.Text = $"Selected {_selectedGraphNodeKeys.Count} graph nodes.";
+                e.Handled = true;
+                return;
+            }
+
+            if ((Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control && e.Key == Key.E)
+            {
+                ConnectSelectedNodes_Click(this, new RoutedEventArgs());
+                e.Handled = true;
+            }
+        }
+    }
+
+    public class Person : INotifyPropertyChanged
+    {
+        private string _name = string.Empty;
+        private string _email = string.Empty;
+        private string _phone = string.Empty;
+        private string _country = string.Empty;
+
+        public string Name { get => _name; set { _name = value; OnPropertyChanged(nameof(Name)); } }
+        public string Email { get => _email; set { _email = value; OnPropertyChanged(nameof(Email)); } }
+        public string Phone { get => _phone; set { _phone = value; OnPropertyChanged(nameof(Phone)); } }
+        public string Country { get => _country; set { _country = value; OnPropertyChanged(nameof(Country)); } }
+
+        public event PropertyChangedEventHandler? PropertyChanged;
+        protected void OnPropertyChanged(string propName) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propName));
+    }
+
+    public class GraphStateSnapshot
+    {
+        public List<Person> Entities { get; set; } = new();
+        public Dictionary<string, Point> NodePositions { get; set; } = new();
+        public HashSet<string> ManualConnections { get; set; } = new();
+        public HashSet<string> SelectedNodeKeys { get; set; } = new();
+        public string? SelectedConnectionKey { get; set; }
+        public double Zoom { get; set; }
+        public double OffsetX { get; set; }
+        public double OffsetY { get; set; }
+    }
+}
+
+
+--------------------------------------------------------
+
+mainwindow.xaml
+
+--------------------------------------------------------
+
+
+<Window x:Class="MiniGotham.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Sentinel Apex" Height="750" Width="1400"
+        Background="{DynamicResource ThemeWindowBg}">
+    <Window.Resources>
+        <SolidColorBrush x:Key="ThemeWindowBg" Color="White"/>
+        <SolidColorBrush x:Key="ThemePanelBg" Color="#F5F5F5"/>
+        <SolidColorBrush x:Key="ThemeInputBg" Color="White"/>
+        <SolidColorBrush x:Key="ThemeTextFg" Color="Black"/>
+        <SolidColorBrush x:Key="ThemeAccent" Color="#4682B4"/>
+        <SolidColorBrush x:Key="ThemeBorder" Color="#D3D3D3"/>
+        <SolidColorBrush x:Key="ThemeGraphBg" Color="#F5F5F5"/>
+        <Style TargetType="Button" x:Key="ThemedButton">
+            <Setter Property="Margin" Value="4"/>
+            <Setter Property="Padding" Value="8,4"/>
+            <Setter Property="Background" Value="{DynamicResource ThemeAccent}"/>
+            <Setter Property="Foreground" Value="{DynamicResource ThemeTextFg}"/>
+        </Style>
+        <Style TargetType="Button" BasedOn="{StaticResource ThemedButton}"/>
+        <Style TargetType="TextBox">
+            <Setter Property="Margin" Value="4"/>
+            <Setter Property="Padding" Value="4,2"/>
+            <Setter Property="Background" Value="{DynamicResource ThemeInputBg}"/>
+            <Setter Property="Foreground" Value="{DynamicResource ThemeTextFg}"/>
+            <Setter Property="BorderBrush" Value="{DynamicResource ThemeBorder}"/>
+        </Style>
+        <Style TargetType="DataGrid">
+            <Setter Property="GridLinesVisibility" Value="Horizontal"/>
+            <Setter Property="Background" Value="{DynamicResource ThemeInputBg}"/>
+            <Setter Property="Foreground" Value="{DynamicResource ThemeTextFg}"/>
+        </Style>
+        <Style TargetType="ListBox">
+            <Setter Property="Background" Value="{DynamicResource ThemeInputBg}"/>
+            <Setter Property="Foreground" Value="{DynamicResource ThemeTextFg}"/>
+        </Style>
+        <Style TargetType="ComboBox">
+            <Setter Property="Background" Value="{DynamicResource ThemeInputBg}"/>
+            <Setter Property="Foreground" Value="{DynamicResource ThemeTextFg}"/>
+        </Style>
+        <Style TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{DynamicResource ThemeTextFg}"/>
+        </Style>
+    </Window.Resources>
+
+    <Grid x:Name="RootGrid">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <DockPanel Grid.Row="0" Margin="8">
+            <StackPanel Orientation="Horizontal">
+                <TextBlock Text="Sentinel Apex" FontSize="22" FontWeight="Bold" VerticalAlignment="Center"/>
+                <TextBlock Text="   (This tool is not made for malicious content)" FontSize="12" Opacity="0.7" VerticalAlignment="Center"/>
+            </StackPanel>
+
+            <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
+                <TextBlock Text="Theme:" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                <ComboBox x:Name="ThemeCombo" Width="120" SelectionChanged="ThemeCombo_SelectionChanged"/>
+                <TextBlock Text="Global search:" VerticalAlignment="Center" Margin="12,0,4,0"/>
+                <TextBox x:Name="GlobalSearchBox" Width="200" TextChanged="FilterChanged"/>
+                <Button Content="History" Click="SearchHistory_Click"/>
+                <Button Content="Reload DB" Click="ReloadDb_Click"/>
+                <Button Content="Stats" Click="Stats_Click"/>
+                <Button Content="Save Workspace" Click="SaveWorkspace_Click"/>
+                <Button Content="Load Workspace" Click="LoadWorkspace_Click"/>
+                <Button Content="Export" Click="ExportInvestigation_Click"/>
+                <Button Content="Clear Investigation" Click="ClearInvestigation_Click"/>
+            </StackPanel>
+        </DockPanel>
+
+        <TabControl x:Name="MainTabControl" Grid.Row="1" Margin="8" SelectionChanged="MainTabControl_SelectionChanged" Background="{DynamicResource ThemePanelBg}">
+            <TabItem Header="Workspace">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="3.5*"/>
+                        <ColumnDefinition Width="2.5*"/>
+                    </Grid.ColumnDefinitions>
+
+                    <Grid Grid.Column="0">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                        </Grid.RowDefinitions>
+
+                        <Border x:Name="FilterBorder" Grid.Row="0" Padding="8" CornerRadius="4" Background="{DynamicResource ThemePanelBg}">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="Name:" VerticalAlignment="Center"/>
+                                <TextBox x:Name="NameFilterBox" Width="150" TextChanged="FilterChanged"/>
+                                <TextBlock Text="Email:" VerticalAlignment="Center" Margin="12,0,0,0"/>
+                                <TextBox x:Name="EmailFilterBox" Width="200" TextChanged="FilterChanged"/>
+                                <TextBlock Text="Phone:" VerticalAlignment="Center" Margin="12,0,0,0"/>
+                                <TextBox x:Name="PhoneFilterBox" Width="130" TextChanged="FilterChanged"/>
+                                <TextBlock Text="Country:" VerticalAlignment="Center" Margin="12,0,0,0"/>
+                                <TextBox x:Name="CountryFilterBox" Width="150" TextChanged="FilterChanged"/>
+                                <Button Content="Clear" Margin="12,0,0,0" Click="ClearFilters_Click"/>
+                            </StackPanel>
+                        </Border>
+
+                        <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="4">
+                            <Button Content="Add Selected to Investigation" Click="AddSelectedToInvestigation_Click"/>
+                        </StackPanel>
+
+                        <Border x:Name="GridBorder" Grid.Row="2" Margin="0,8,0,0" CornerRadius="4" Background="{DynamicResource ThemeInputBg}">
+                            <DataGrid x:Name="PeopleGrid"
+                                      AutoGenerateColumns="False"
+                                      IsReadOnly="True"
+                                      SelectionMode="Extended"
+                                      CanUserAddRows="False"
+                                      HeadersVisibility="Column"
+                                      BorderThickness="0"
+                                      SelectionChanged="PeopleGrid_SelectionChanged"
+                                      MouseDoubleClick="PeopleGrid_MouseDoubleClick">
+                                <DataGrid.ContextMenu>
+                                    <ContextMenu>
+                                        <MenuItem Header="Add to Investigation" Click="AddToInvestigation_Click"/>
+                                        <MenuItem Header="Add Selected to Investigation" Click="AddSelectedToInvestigation_Click"/>
+                                        <MenuItem Header="Add to Graph" Click="AddToGraph_Click"/>
+                                        <MenuItem Header="Add Selected to Graph" Click="AddSelectedToGraph_Click"/>
+                                    </ContextMenu>
+                                </DataGrid.ContextMenu>
+                                <DataGrid.Columns>
+                                    <DataGridTextColumn Header="Name" Binding="{Binding Name}" Width="2*"/>
+                                    <DataGridTextColumn Header="Email" Binding="{Binding Email}" Width="2*"/>
+                                    <DataGridTextColumn Header="Phone" Binding="{Binding Phone}" Width="*"/>
+                                    <DataGridTextColumn Header="Country" Binding="{Binding Country}" Width="*"/>
+                                </DataGrid.Columns>
+                            </DataGrid>
+                        </Border>
+                    </Grid>
+
+                    <Grid Grid.Column="1" Margin="8,0,0,0">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="2*"/>
+                            <RowDefinition Height="*"/>
+                            <RowDefinition Height="2*"/>
+                            <RowDefinition Height="3*"/>
+                        </Grid.RowDefinitions>
+
+                        <Border x:Name="DetailBorder" Grid.Row="0" CornerRadius="4" Padding="8" Margin="0,0,0,8" Background="{DynamicResource ThemePanelBg}">
+                            <StackPanel>
+                                <TextBlock Text="Entity Details" FontWeight="Bold" FontSize="14" Margin="0,0,0,4"/>
+                                <Separator Margin="0,4,0,4"/>
+                                <TextBlock Text="Name:" FontWeight="Bold"/>
+                                <TextBlock x:Name="DetailName" Text="(auto-selected)" TextWrapping="Wrap"/>
+                                <TextBlock Text="Email:" FontWeight="Bold" Margin="0,6,0,0"/>
+                                <TextBlock x:Name="DetailEmail" TextWrapping="Wrap"/>
+                                <TextBlock Text="Phone:" FontWeight="Bold" Margin="0,6,0,0"/>
+                                <TextBlock x:Name="DetailPhone" TextWrapping="Wrap"/>
+                                <TextBlock Text="Country:" FontWeight="Bold" Margin="0,6,0,0"/>
+                                <TextBlock x:Name="DetailCountry" TextWrapping="Wrap"/>
+                                <TextBlock Text="Derived Links" FontWeight="Bold" Margin="0,10,0,0"/>
+                                <TextBlock x:Name="DetailDomain" FontStyle="Italic" Margin="0,2,0,0"/>
+                                <TextBlock x:Name="DetailPhoneCluster" FontStyle="Italic" Margin="0,2,0,0"/>
+
+                                <TextBlock Text="Tags" FontWeight="Bold" Margin="0,10,0,0"/>
+                                <StackPanel x:Name="TagButtonsPanel" Orientation="Horizontal" Margin="0,4,0,0"/>
+                                <TextBlock Text="Notes" FontWeight="Bold" Margin="0,8,0,0"/>
+                                <TextBox x:Name="NotesBox" Height="50" TextWrapping="Wrap" AcceptsReturn="True" LostFocus="NotesBox_LostFocus"/>
+
+                                <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                                    <Button Content="Add to Investigation" Click="AddToInvestigation_Click"/>
+                                </StackPanel>
+                            </StackPanel>
+                        </Border>
+
+                        <Border x:Name="RelatedBorder" Grid.Row="1" CornerRadius="4" Padding="8" Margin="0,0,0,8" Background="{DynamicResource ThemePanelBg}">
+                            <Grid>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="*"/>
+                                </Grid.RowDefinitions>
+                                <StackPanel Orientation="Horizontal" Grid.Row="0">
+                                    <TextBlock Text="Related Entities" FontWeight="Bold" FontSize="14"/>
+                                    <TextBlock Text="   (same domain or phone cluster)" FontSize="11" Opacity="0.7" VerticalAlignment="Center"/>
+                                </StackPanel>
+                                <ListBox x:Name="RelatedList" Grid.Row="1" Margin="0,6,0,0" MouseRightButtonUp="RelatedList_MouseRightButtonUp">
+                                    <ListBox.ItemTemplate>
+                                        <DataTemplate>
+                                            <StackPanel Margin="4">
+                                                <TextBlock Text="{Binding Name}" FontWeight="Bold"/>
+                                                <TextBlock Text="{Binding Email}" FontSize="11" Opacity="0.8"/>
+                                                <TextBlock Text="{Binding Phone}" FontSize="11" Opacity="0.8"/>
+                                                <TextBlock Text="{Binding Country}" FontSize="11" Opacity="0.8"/>
+                                            </StackPanel>
+                                        </DataTemplate>
+                                    </ListBox.ItemTemplate>
+                                </ListBox>
+                            </Grid>
+                        </Border>
+
+                        <Border x:Name="InvBorder" Grid.Row="2" CornerRadius="4" Padding="8" Margin="0,0,0,8" Background="{DynamicResource ThemePanelBg}">
+                            <Grid>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="*"/>
+                                </Grid.RowDefinitions>
+                                <StackPanel Orientation="Horizontal" Grid.Row="0">
+                                    <TextBlock Text="Investigation Board" FontWeight="Bold" FontSize="14"/>
+                                    <TextBlock Text="   (double-click row or use button)" FontSize="11" Opacity="0.7" VerticalAlignment="Center"/>
+                                </StackPanel>
+                                <ListBox x:Name="InvestigationList" Grid.Row="1" Margin="0,6,0,0">
+                                    <ListBox.ItemTemplate>
+                                        <DataTemplate>
+                                            <StackPanel Margin="4">
+                                                <TextBlock Text="{Binding Name}" FontWeight="Bold"/>
+                                                <TextBlock Text="{Binding Email}" FontSize="11" Opacity="0.8"/>
+                                                <TextBlock Text="{Binding Phone}" FontSize="11" Opacity="0.8"/>
+                                                <TextBlock Text="{Binding Country}" FontSize="11" Opacity="0.8"/>
+                                            </StackPanel>
+                                        </DataTemplate>
+                                    </ListBox.ItemTemplate>
+                                </ListBox>
+                            </Grid>
+                        </Border>
+
+                        <Border x:Name="ActivityBorder" Grid.Row="3" CornerRadius="4" Padding="8" Background="{DynamicResource ThemePanelBg}">
+                            <Grid>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="*"/>
+                                </Grid.RowDefinitions>
+                                <TextBlock Text="Activity Timeline" FontWeight="Bold" FontSize="14" Grid.Row="0"/>
+                                <ListBox x:Name="ActivityList" Grid.Row="1" Margin="0,6,0,0"/>
+                            </Grid>
+                        </Border>
+                    </Grid>
+                </Grid>
+            </TabItem>
+
+            <TabItem Header="Graph">
+                <Border x:Name="GraphBorder" CornerRadius="4" Padding="8" Background="{DynamicResource ThemePanelBg}">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto"/>
+                            <RowDefinition Height="*"/>
+                        </Grid.RowDefinitions>
+                        <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,4">
+                            <Button Content="Connect Selected (2)" Click="ConnectSelectedNodes_Click"/>
+                            <Button Content="Delete Selected" Click="DeleteSelectedGraphItem_Click"/>
+                            <Button Content="Undo Delete" Click="UndoGraphDelete_Click"/>
+                            <Button Content="Clear Graph" Click="ClearGraph_Click"/>
+                            <Button Content="Add Investigation" Click="AddInvestigationToGraph_Click"/>
+                            <Button Content="Layout: Radial" Click="GraphLayoutRadial_Click"/>
+                            <Button Content="Layout: Random" Click="GraphLayoutRandom_Click"/>
+                            <Button Content="Select Neighbors" Click="SelectNeighbors_Click"/>
+                            <Button Content="Center Selection" Click="CenterSelection_Click"/>
+                            <Button Content="Export PNG" Click="ExportGraphPng_Click"/>
+                            <CheckBox x:Name="ShowAutoConnectionsCheck" Content="Auto Links" IsChecked="True" Margin="8,0,0,0" VerticalAlignment="Center" Checked="GraphVisibilityToggle_Changed" Unchecked="GraphVisibilityToggle_Changed"/>
+                            <CheckBox x:Name="ShowManualConnectionsCheck" Content="Manual Links" IsChecked="True" Margin="6,0,0,0" VerticalAlignment="Center" Checked="GraphVisibilityToggle_Changed" Unchecked="GraphVisibilityToggle_Changed"/>
+                            <TextBlock Text="Search:" VerticalAlignment="Center" Margin="10,0,4,0"/>
+                            <TextBox x:Name="GraphSearchBox" Width="160" TextChanged="GraphSearchBox_TextChanged"/>
+                            <TextBlock Text="Shift+Drag = box select, Delete = remove, Ctrl+A = select all." VerticalAlignment="Center" Margin="8,0,0,0" FontSize="11" Opacity="0.7"/>
+                        </StackPanel>
+                        <Canvas x:Name="GraphCanvas" Grid.Row="1" Background="{DynamicResource ThemeGraphBg}"
+                                MouseWheel="GraphCanvas_MouseWheel"
+                                MouseLeftButtonDown="GraphCanvas_MouseLeftButtonDown"
+                                MouseMove="GraphCanvas_MouseMove"
+                                MouseLeftButtonUp="GraphCanvas_MouseLeftButtonUp"
+                                MouseRightButtonDown="GraphCanvas_MouseRightButtonDown"/>
+                        <TextBlock x:Name="GraphHint" Grid.Row="1" Text="Right-click on people in the grid or related list, then choose Add to Graph. Or select someone to see connections."
+                                   HorizontalAlignment="Center" VerticalAlignment="Center" Opacity="0.6"/>
+                    </Grid>
+                </Border>
+            </TabItem>
+        </TabControl>
+
+        <DockPanel x:Name="StatusBar" Grid.Row="2" Height="28" Background="{DynamicResource ThemePanelBg}">
+            <TextBlock x:Name="StatusText" Margin="8,4" VerticalAlignment="Center" Text="Ready"/>
+        </DockPanel>
+    </Grid>
+</Window>
+-----------------------------------------------------------------------------------------
+
+
+
+Themes.cs 
+-----------------------------------------------------------------------------------------
+
+using System.Windows.Media;
+
+namespace MiniGotham
+{
+    public class AppTheme
+    {
+        public string Name { get; set; } = "";
+        public Brush WindowBg { get; set; } = Brushes.White;
+        public Brush PanelBg { get; set; } = Brushes.WhiteSmoke;
+        public Brush InputBg { get; set; } = Brushes.White;
+        public Brush TextFg { get; set; } = Brushes.Black;
+        public Brush Accent { get; set; } = Brushes.SteelBlue;
+        public Brush AccentHover { get; set; } = Brushes.CornflowerBlue;
+        public Brush Border { get; set; } = Brushes.LightGray;
+        public Brush GraphNodeStroke { get; set; } = Brushes.Gray;
+        public Brush GraphNodeCenter { get; set; } = Brushes.Black;
+        public Brush GraphLine { get; set; } = Brushes.Gray;
+
+        public static AppTheme Light => new()
+        {
+            Name = "Light",
+            WindowBg = Brushes.White,
+            PanelBg = new SolidColorBrush(Color.FromRgb(245, 245, 245)),
+            InputBg = Brushes.White,
+            TextFg = Brushes.Black,
+            Accent = new SolidColorBrush(Color.FromRgb(70, 130, 180)),
+            AccentHover = new SolidColorBrush(Color.FromRgb(100, 149, 237)),
+            Border = new SolidColorBrush(Color.FromRgb(211, 211, 211)),
+            GraphNodeStroke = Brushes.Gray,
+            GraphNodeCenter = Brushes.Black,
+            GraphLine = Brushes.Gray
+        };
+
+        public static AppTheme Dark => new()
+        {
+            Name = "Dark",
+            WindowBg = new SolidColorBrush(Color.FromRgb(27, 31, 35)),
+            PanelBg = new SolidColorBrush(Color.FromRgb(22, 27, 34)),
+            InputBg = new SolidColorBrush(Color.FromRgb(13, 17, 23)),
+            TextFg = Brushes.White,
+            Accent = new SolidColorBrush(Color.FromRgb(45, 51, 59)),
+            AccentHover = new SolidColorBrush(Color.FromRgb(55, 62, 71)),
+            Border = new SolidColorBrush(Color.FromRgb(48, 54, 61)),
+            GraphNodeStroke = new SolidColorBrush(Color.FromRgb(150, 150, 150)),
+            GraphNodeCenter = Brushes.White,
+            GraphLine = new SolidColorBrush(Color.FromRgb(100, 100, 100))
+        };
+
+        public static AppTheme Blue => new()
+        {
+            Name = "Blue",
+            WindowBg = new SolidColorBrush(Color.FromRgb(220, 235, 255)),
+            PanelBg = new SolidColorBrush(Color.FromRgb(200, 225, 255)),
+            InputBg = Brushes.White,
+            TextFg = new SolidColorBrush(Color.FromRgb(20, 50, 90)),
+            Accent = new SolidColorBrush(Color.FromRgb(30, 90, 180)),
+            AccentHover = new SolidColorBrush(Color.FromRgb(60, 120, 220)),
+            Border = new SolidColorBrush(Color.FromRgb(150, 190, 230)),
+            GraphNodeStroke = new SolidColorBrush(Color.FromRgb(50, 100, 180)),
+            GraphNodeCenter = new SolidColorBrush(Color.FromRgb(20, 60, 120)),
+            GraphLine = new SolidColorBrush(Color.FromRgb(100, 150, 220))
+        };
+
+        public static AppTheme Green => new()
+        {
+            Name = "Green",
+            WindowBg = new SolidColorBrush(Color.FromRgb(230, 250, 235)),
+            PanelBg = new SolidColorBrush(Color.FromRgb(210, 240, 218)),
+            InputBg = Brushes.White,
+            TextFg = new SolidColorBrush(Color.FromRgb(20, 80, 40)),
+            Accent = new SolidColorBrush(Color.FromRgb(34, 139, 34)),
+            AccentHover = new SolidColorBrush(Color.FromRgb(50, 160, 50)),
+            Border = new SolidColorBrush(Color.FromRgb(160, 210, 170)),
+            GraphNodeStroke = new SolidColorBrush(Color.FromRgb(40, 120, 60)),
+            GraphNodeCenter = new SolidColorBrush(Color.FromRgb(20, 80, 40)),
+            GraphLine = new SolidColorBrush(Color.FromRgb(80, 160, 100))
+        };
+
+        public static AppTheme Purple => new()
+        {
+            Name = "Purple",
+            WindowBg = new SolidColorBrush(Color.FromRgb(245, 235, 255)),
+            PanelBg = new SolidColorBrush(Color.FromRgb(230, 220, 250)),
+            InputBg = Brushes.White,
+            TextFg = new SolidColorBrush(Color.FromRgb(60, 30, 90)),
+            Accent = new SolidColorBrush(Color.FromRgb(106, 90, 205)),
+            AccentHover = new SolidColorBrush(Color.FromRgb(138, 120, 230)),
+            Border = new SolidColorBrush(Color.FromRgb(180, 160, 220)),
+            GraphNodeStroke = new SolidColorBrush(Color.FromRgb(100, 70, 160)),
+            GraphNodeCenter = new SolidColorBrush(Color.FromRgb(70, 40, 120)),
+            GraphLine = new SolidColorBrush(Color.FromRgb(140, 110, 200))
+        };
+
+        public static AppTheme Sunset => new()
+        {
+            Name = "Sunset",
+            WindowBg = new SolidColorBrush(Color.FromRgb(255, 245, 235)),
+            PanelBg = new SolidColorBrush(Color.FromRgb(255, 230, 210)),
+            InputBg = Brushes.White,
+            TextFg = new SolidColorBrush(Color.FromRgb(90, 50, 30)),
+            Accent = new SolidColorBrush(Color.FromRgb(205, 92, 92)),
+            AccentHover = new SolidColorBrush(Color.FromRgb(220, 120, 100)),
+            Border = new SolidColorBrush(Color.FromRgb(230, 180, 150)),
+            GraphNodeStroke = new SolidColorBrush(Color.FromRgb(180, 80, 60)),
+            GraphNodeCenter = new SolidColorBrush(Color.FromRgb(140, 50, 30)),
+            GraphLine = new SolidColorBrush(Color.FromRgb(200, 130, 100))
+        };
+
+        public static AppTheme Gotham => new()
+        {
+            Name = "Gotham",
+            WindowBg = new SolidColorBrush(Color.FromRgb(13, 17, 23)),
+            PanelBg = new SolidColorBrush(Color.FromRgb(22, 27, 34)),
+            InputBg = new SolidColorBrush(Color.FromRgb(13, 17, 23)),
+            TextFg = Brushes.White,
+            Accent = new SolidColorBrush(Color.FromRgb(45, 51, 59)),
+            AccentHover = new SolidColorBrush(Color.FromRgb(55, 62, 71)),
+            Border = new SolidColorBrush(Color.FromRgb(48, 54, 61)),
+            GraphNodeStroke = new SolidColorBrush(Color.FromRgb(100, 149, 237)),
+            GraphNodeCenter = new SolidColorBrush(Color.FromRgb(255, 165, 0)),
+            GraphLine = new SolidColorBrush(Color.FromRgb(80, 90, 100))
+        };
+
+        public static AppTheme[] BuiltIn => new[] { Light, Dark, Blue, Green, Purple, Sunset, Gotham };
+    }
+}
+
+
